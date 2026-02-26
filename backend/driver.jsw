@@ -1,0 +1,434 @@
+import wixData from "wix-data";
+
+const COLLECTION = "MobileApp";
+const MEMBER_PROFILES = "MemberProfiles";
+
+// ===== Trip fields (MobileApp) =====
+const STATUS_FIELD = "status"; 
+const DRIVER_STATUS_FIELD = "driverStatus"; // driver lifecycle field
+const ACCEPTED_TIME_FIELD = "acceptedTime";
+const DRIVER_PROFILE_FIELD = "driverProfile";
+const DRIVER_LEGACY_FIELD = "driverid";
+
+// ===== Matching fields =====
+const MIN_RANK_FIELD = "minRank";
+const MAX_RANK_FIELD = "maxRank";
+const REQ_TRUCK_CONFIG_FIELD = "reqTruckConfig";
+
+// ===== Driver fields (MemberProfiles) =====
+const DRIVER_RANK_FIELD = "truckRank";
+const DRIVER_CONFIG_FIELD = "truckConfig";
+const PROFILE_COMPLETE_FIELD = "profileComplete"; // optional gate (kept as non-blocking reference)
+
+// ===== OTP fields (MobileApp) =====
+const GENERATED_LOADING_OTP_FIELD = "loadingOtp";
+const GENERATED_DELIVERY_OTP_FIELD = "deliveryOtp";
+
+// Driver-entered OTP storage
+const DRIVER_LOADING_OTP_ENTERED_FIELD = "otp";
+const DRIVER_DELIVERY_OTP_ENTERED_FIELD = "deliveryOtpEntered";
+const LOADING_OTP_VERIFIED_AT_FIELD = "loadingOtpVerifiedAt";
+
+const ACTIVE_TRIP_4H_MSG = "One active accepted trip allowed within 4 hours.";
+
+// ---------- helpers ----------
+function norm(v) {
+  return String(v || "").trim();
+}
+function lower(v) {
+  return norm(v).toLowerCase();
+}
+function isStatus(v, s) {
+  return lower(v) === lower(s);
+}
+function asNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function normalizeOtp(v) {
+  return String(v || "").replace(/\D/g, "").trim();
+}
+
+function isAcceptedWithinLast4Hours(acceptedTimeRaw) {
+  const iso = norm(acceptedTimeRaw);
+  if (!iso) return false;
+
+  const ts = new Date(iso).getTime();
+  if (!Number.isFinite(ts)) return false;
+
+  return Date.now() - ts <= 4 * 60 * 60 * 1000;
+}
+
+function getAssignedDriverId(item) {
+  const v = item?.[DRIVER_PROFILE_FIELD];
+  if (v) return String(v);
+
+  const legacy = item?.[DRIVER_LEGACY_FIELD];
+  if (legacy) return String(legacy);
+
+  return "";
+}
+
+function setAssignedDriver(item, driverId) {
+  item[DRIVER_PROFILE_FIELD] = driverId;
+  item[DRIVER_LEGACY_FIELD] = driverId;
+}
+
+function isOwnerOrAssigned(memberProfileId, tripItem) {
+  const id = norm(memberProfileId);
+  if (!id) return false;
+
+  const owner = norm(tripItem?.memberProfileId) || norm(tripItem?.clientId) || norm(tripItem?.clientid);
+  const assigned = getAssignedDriverId(tripItem);
+
+  return id === owner || id === assigned;
+}
+
+async function getDriverProfileLoose(driverKeyRaw) {
+  const key = norm(driverKeyRaw);
+  if (!key) throw new Error("Missing driverMemberProfileId");
+
+  try {
+    const p1 = await wixData.get(MEMBER_PROFILES, key, { suppressAuth: true });
+    if (p1) return p1;
+  } catch (_) {}
+
+  try {
+    const res = await wixData.query(MEMBER_PROFILES).eq("memberId", key).limit(1).find({ suppressAuth: true });
+    if (res.items?.length) return res.items[0];
+  } catch (_) {}
+
+  const looksPhone = key.startsWith("+") && key.length >= 9;
+  if (looksPhone) {
+    const res2 = await wixData
+      .query(MEMBER_PROFILES)
+      .eq("mobileNumber", key)
+      .limit(1)
+      .find({ suppressAuth: true });
+    if (res2.items?.length) return res2.items[0];
+  }
+
+  throw new Error("Driver profile not found");
+}
+
+async function hasActiveAcceptedTripIn4h(driverId, excludeRecordId) {
+  const sinceIso = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
+
+  let query = wixData
+    .query(COLLECTION)
+    .eq(DRIVER_STATUS_FIELD, "Accepted")
+    .eq(DRIVER_LEGACY_FIELD, driverId)
+    .ge(ACCEPTED_TIME_FIELD, sinceIso)
+    .limit(1);
+
+  if (excludeRecordId) {
+    query = query.ne("_id", excludeRecordId);
+  }
+
+  const res = await query.find({ suppressAuth: true });
+  return res.items?.[0] || null;
+}
+
+/* =========================================================
+   1) DRIVER ACCEPT (without acceptTripById)
+   Rule1: no status === Confirmed hard block
+   Rule2: client lifecycle remains in `status` (unchanged here)
+   Rule3: driver lifecycle writes only to driver fields
+   Rule4: 4-hour guard via driverStatus + acceptedTime
+   Rule5: no status LOCKED assignment gate
+   Rule6: acceptTripById removed
+========================================================= */
+export async function setDriverAcceptedTrip(recordId, driverMemberProfileId) {
+  try {
+    const rid = norm(recordId);
+    if (!rid) return { ok: false, reason: "missing_recordId", message: "Missing recordId" };
+
+    const driver = await getDriverProfileLoose(driverMemberProfileId);
+    const driverId = norm(driver?._id);
+    if (!driverId) {
+      return { ok: false, reason: "driver_profile_missing", message: "Driver profile missing _id" };
+    }
+
+    const item = await wixData.get(COLLECTION, rid, { suppressAuth: true });
+    if (!item) return { ok: false, reason: "not_found", message: "Trip not found", recordId: rid };
+
+    const assignedDriver = getAssignedDriverId(item);
+    const driverStatusNow = norm(item?.[DRIVER_STATUS_FIELD]);
+
+    if (isStatus(driverStatusNow, "Accepted") && assignedDriver && assignedDriver !== driverId) {
+      const acceptedTimeNow = item?.[ACCEPTED_TIME_FIELD];
+      if (isAcceptedWithinLast4Hours(acceptedTimeNow)) {
+        return {
+          ok: false,
+          reason: "trip_taken",
+          message: "Trip already taken",
+          by: assignedDriver,
+          acceptedTime: acceptedTimeNow || null
+        };
+      }
+    }
+
+    const active = await hasActiveAcceptedTripIn4h(driverId, rid);
+    if (active) {
+      return {
+        ok: false,
+        reason: "driver_has_active_trip_4h",
+        message: ACTIVE_TRIP_4H_MSG,
+        activeTripId: active._id,
+        acceptedTime: active?.[ACCEPTED_TIME_FIELD] || null
+      };
+    }
+
+    const tripMin = asNum(item?.[MIN_RANK_FIELD]);
+    const tripMax = asNum(item?.[MAX_RANK_FIELD]);
+    const driverRank = asNum(driver?.[DRIVER_RANK_FIELD]);
+
+    if (tripMin != null && tripMax != null && driverRank != null) {
+      if (driverRank < tripMin || driverRank > tripMax) {
+        return { ok: false, reason: "rank_not_eligible", message: "Driver not eligible by rank" };
+      }
+    }
+
+    const tripConfig = norm(item?.[REQ_TRUCK_CONFIG_FIELD]);
+    const driverConfig = norm(driver?.[DRIVER_CONFIG_FIELD]);
+    if (tripConfig && driverConfig && tripConfig !== driverConfig) {
+      return { ok: false, reason: "config_mismatch", message: "Truck config mismatch" };
+    }
+
+    // driver-only fields update (status untouched)
+    item[DRIVER_STATUS_FIELD] = "Accepted";
+    setAssignedDriver(item, driverId);
+    item[ACCEPTED_TIME_FIELD] = new Date().toISOString();
+
+    const updated = await wixData.update(COLLECTION, item, { suppressAuth: true });
+
+    return {
+      ok: true,
+      id: updated._id,
+      status: updated?.[STATUS_FIELD] || "",
+      driverStatus: updated?.[DRIVER_STATUS_FIELD] || "Accepted",
+      acceptedTime: updated?.[ACCEPTED_TIME_FIELD] || null,
+      driverProfile: getAssignedDriverId(updated)
+    };
+  } catch (e) {
+    console.error("setDriverAcceptedTrip error:", e);
+    return { ok: false, reason: "server_error", message: e?.message || "Server error" };
+  }
+}
+
+/* =========================================================
+   2) VALIDATE ACTIVE DRIVER TRIP
+========================================================= */
+export async function validateAcceptedTrip(recordId, driverId) {
+  try {
+    const rid = norm(recordId);
+    const did = norm(driverId);
+
+    if (!rid) return { ok: false, message: "Missing recordId" };
+    if (!did) return { ok: false, message: "Missing driverId" };
+
+    const trip = await wixData.get(COLLECTION, rid, { suppressAuth: true });
+    if (!trip) return { ok: false, message: "Trip not found" };
+
+    if (!isStatus(trip?.[DRIVER_STATUS_FIELD], "Accepted")) {
+      return { ok: false, message: `Trip not active (driverStatus=${trip?.[DRIVER_STATUS_FIELD] || ""})` };
+    }
+
+    const assigned = getAssignedDriverId(trip);
+    if (!assigned || assigned !== did) {
+      return { ok: false, message: "Trip not assigned to this driver" };
+    }
+
+    return { ok: true, recordId: trip._id, otp: trip?.[DRIVER_LOADING_OTP_ENTERED_FIELD] || null };
+  } catch (e) {
+    console.error("validateAcceptedTrip error:", e);
+    return { ok: false, message: e?.message || "validateAcceptedTrip failed" };
+  }
+}
+
+// Backward compatibility alias for pages still calling validateLockedTrip
+export async function validateLockedTrip(recordId, driverId) {
+  return validateAcceptedTrip(recordId, driverId);
+}
+
+/* =========================================================
+   3) SUBMIT LOADING OTP
+========================================================= */
+export async function submitLoadingOtp(recordId, driverId, enteredOtp) {
+  try {
+    const rid = norm(recordId);
+    const did = norm(driverId);
+    const otpIn = normalizeOtp(enteredOtp);
+
+    if (!rid) return { ok: false, message: "Missing recordId" };
+    if (!did) return { ok: false, message: "Missing driverId" };
+    if (!otpIn || otpIn.length !== 6) return { ok: false, message: "Invalid OTP" };
+
+    const trip = await wixData.get(COLLECTION, rid, { suppressAuth: true });
+    if (!trip) return { ok: false, message: "Trip not found" };
+
+    if (!isStatus(trip?.[DRIVER_STATUS_FIELD], "Accepted")) {
+      return { ok: false, message: `Trip not active (driverStatus=${trip?.[DRIVER_STATUS_FIELD] || ""})` };
+    }
+
+    if (getAssignedDriverId(trip) !== did) {
+      return { ok: false, message: "Trip not assigned to this driver" };
+    }
+
+    const expected = normalizeOtp(trip?.[GENERATED_LOADING_OTP_FIELD]);
+    if (!expected || expected.length !== 6) {
+      return { ok: false, message: "Loading OTP not generated yet (payment pending)" };
+    }
+
+    const already = normalizeOtp(trip?.[DRIVER_LOADING_OTP_ENTERED_FIELD]);
+    if (already) {
+      return { ok: true, message: "Loading OTP already submitted" };
+    }
+
+    if (otpIn !== expected) {
+      return { ok: false, message: "Incorrect Loading OTP" };
+    }
+
+    trip[DRIVER_LOADING_OTP_ENTERED_FIELD] = otpIn;
+    trip[LOADING_OTP_VERIFIED_AT_FIELD] = new Date().toISOString();
+
+    await wixData.update(COLLECTION, trip, { suppressAuth: true });
+    return { ok: true };
+  } catch (e) {
+    console.error("submitLoadingOtp error:", e);
+    return { ok: false, message: e?.message || "submitLoadingOtp failed" };
+  }
+}
+
+/* =========================================================
+   4) VERIFY Loading OTP (Client OR Driver)
+========================================================= */
+export async function verifyLoadingOtp(recordId, memberProfileId, enteredOtp) {
+  try {
+    const rid = norm(recordId);
+    const pid = norm(memberProfileId);
+    const otp = normalizeOtp(enteredOtp);
+
+    if (!rid || !pid || !otp) return { ok: false, message: "Missing parameters" };
+
+    const rec = await wixData.get(COLLECTION, rid, { suppressAuth: true });
+    if (!rec) return { ok: false, message: "Trip not found" };
+
+    const st = norm(rec?.[STATUS_FIELD]);
+    if (!(isStatus(st, "Paid") || isStatus(st, "LOCKED") || isStatus(st, "COMPLETED"))) {
+      return { ok: false, message: "Trip is not Paid/Locked/Completed yet" };
+    }
+
+    if (!isOwnerOrAssigned(pid, rec)) return { ok: false, message: "Not allowed" };
+
+    const expected = normalizeOtp(rec?.[GENERATED_LOADING_OTP_FIELD]);
+    if (!expected) return { ok: false, message: "Loading OTP not generated yet" };
+    if (otp !== expected) return { ok: false, message: "Invalid loading OTP" };
+
+    return { ok: true };
+  } catch (e) {
+    console.error("verifyLoadingOtp error:", e);
+    return { ok: false, message: e?.message || "Verify failed" };
+  }
+}
+
+/* =========================================================
+   5) VERIFY Delivery OTP (Client OR Driver)
+========================================================= */
+export async function verifyDeliveryOtp(recordId, memberProfileId, enteredOtp) {
+  try {
+    const rid = norm(recordId);
+    const pid = norm(memberProfileId);
+    const otp = normalizeOtp(enteredOtp);
+
+    if (!rid || !pid || !otp) return { ok: false, message: "Missing parameters" };
+
+    const rec = await wixData.get(COLLECTION, rid, { suppressAuth: true });
+    if (!rec) return { ok: false, message: "Trip not found" };
+
+    const st = norm(rec?.[STATUS_FIELD]);
+    if (!(isStatus(st, "Paid") || isStatus(st, "LOCKED") || isStatus(st, "COMPLETED"))) {
+      return { ok: false, message: "Trip is not Paid/Locked/Completed yet" };
+    }
+
+    if (!isOwnerOrAssigned(pid, rec)) return { ok: false, message: "Not allowed" };
+
+    const expected = normalizeOtp(rec?.[GENERATED_DELIVERY_OTP_FIELD]);
+    if (!expected) return { ok: false, message: "Delivery OTP not generated yet" };
+    if (otp !== expected) return { ok: false, message: "Invalid delivery OTP" };
+
+    return { ok: true };
+  } catch (e) {
+    console.error("verifyDeliveryOtp error:", e);
+    return { ok: false, message: e?.message || "Verify failed" };
+  }
+}
+
+/* =========================================================
+   6) Legacy: Driver submits entered Loading OTP
+========================================================= */
+export async function submitTripOtp(recordId, driverMemberProfileId, otpVal) {
+  return submitLoadingOtp(recordId, driverMemberProfileId, otpVal);
+}
+
+/* =========================================================
+   7) Driver submits entered Delivery OTP + completes trip
+========================================================= */
+export async function submitDeliveryOtp(recordId, driverMemberProfileId, deliveryOtpVal) {
+  try {
+    const rid = norm(recordId);
+    const did = norm(driverMemberProfileId);
+    const deliveryOtp = normalizeOtp(deliveryOtpVal);
+
+    if (!rid || !did || !deliveryOtp) return { ok: false, message: "Missing parameters" };
+
+    const rec = await wixData.get(COLLECTION, rid, { suppressAuth: true });
+    if (!rec) return { ok: false, message: "Trip not found" };
+
+    if (!isStatus(rec?.[DRIVER_STATUS_FIELD], "Accepted")) {
+      return { ok: false, message: "Trip is not Accepted yet" };
+    }
+
+    if (getAssignedDriverId(rec) !== did) return { ok: false, message: "Trip not assigned to this driver" };
+
+    const enteredLoadingOtp = normalizeOtp(rec?.[DRIVER_LOADING_OTP_ENTERED_FIELD]);
+    if (!enteredLoadingOtp) return { ok: false, message: "Submit loading OTP first." };
+
+    const expectedDelivery = normalizeOtp(rec?.[GENERATED_DELIVERY_OTP_FIELD]);
+    if (expectedDelivery && deliveryOtp !== expectedDelivery) {
+      return { ok: false, message: "Invalid delivery OTP" };
+    }
+
+    rec[DRIVER_DELIVERY_OTP_ENTERED_FIELD] = deliveryOtp;
+    rec[DRIVER_STATUS_FIELD] = "Completed";
+    rec[STATUS_FIELD] = "COMPLETED"; // keep client lifecycle final state
+
+    await wixData.update(COLLECTION, rec, { suppressAuth: true });
+    return { ok: true };
+  } catch (e) {
+    console.error("submitDeliveryOtp error:", e);
+    return { ok: false, message: e?.message || "Delivery OTP save failed" };
+  }
+}
+
+export async function submitDeliveryOtpAndComplete(recordId, driverMemberProfileId, deliveryOtpVal) {
+  return submitDeliveryOtp(recordId, driverMemberProfileId, deliveryOtpVal);
+}
+
+/* =========================================================
+   8) Auth helpers for dashboard
+========================================================= */
+export async function logoutDriver(memberProfileId) {
+  if (!memberProfileId) throw new Error("Missing memberProfileId");
+  const profile = await wixData.get(MEMBER_PROFILES, memberProfileId, { suppressAuth: true });
+  profile.isLoggedIn = false;
+  return wixData.update(MEMBER_PROFILES, profile, { suppressAuth: true });
+}
+
+export async function deleteAccountAndLogout(memberProfileId) {
+  if (!memberProfileId) throw new Error("Missing memberProfileId");
+  const profile = await wixData.get(MEMBER_PROFILES, memberProfileId, { suppressAuth: true });
+  profile.isActive = false;
+  profile.isLoggedIn = false;
+  return wixData.update(MEMBER_PROFILES, profile, { suppressAuth: true });
+}
